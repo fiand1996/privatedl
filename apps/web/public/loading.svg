@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="arrow" x1="150" y1="100" x2="350" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F76F75"/>
+      <stop offset="1" stop-color="#32BDF0"/>
+    </linearGradient>
+  </defs>
+  <!-- A standalone download glyph: no gallery clover or background shape. -->
+  <path d="M224 72a24 24 0 0 1 24-24h16a24 24 0 0 1 24 24v155h55c22 0 33 27 17 43L273 357a24 24 0 0 1-34 0L152 270c-16-16-5-43 17-43h55z" fill="url(#arrow)"/>
+  <!-- Warm/cool split tray keeps the same four-color family. -->
+  <path d="M112 326v63c0 25 20 45 45 45h99" fill="none" stroke="#FBBF24" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M256 434h99c25 0 45-20 45-45v-63" fill="none" stroke="#31CFA0" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

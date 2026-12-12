@@ -1,0 +1,26 @@
+{
+  "name": "privatedl",
+  "private": true,
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "start": "turbo run start",
+    "lint": "turbo run lint",
+    "format": "prettier --write \"**/*.{ts,tsx,md}\"",
+    "mobile:get": "node scripts/polyglot-task.mjs mobile pub get",
+    "mobile:pub": "node scripts/polyglot-task.mjs mobile pub",
+    "mobile:analyze": "node scripts/polyglot-task.mjs mobile analyze",
+    "mobile:test": "node scripts/polyglot-task.mjs mobile test",
+    "mobile:run": "node scripts/polyglot-task.mjs mobile run",
+    "mobile:build:apk": "node scripts/polyglot-task.mjs mobile build apk --release --split-per-abi"
+  },
+  "devDependencies": {
+    "eslint": "10.9.1",
+    "prettier": "3.9.6",
+    "turbo": "^2.11.13"
+  },
+  "engines": {
+    "node": ">=24.20.0"
+  },
+  "packageManager": "pnpm@12.21.0"
+}

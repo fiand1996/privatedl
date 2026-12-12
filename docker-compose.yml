@@ -1,0 +1,26 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - privatedl_redis:/data
+
+  privatedl:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3312:3312"
+    environment:
+      NODE_ENV: production
+      PORT: 3312
+      DATABASE_URL: /app/data/app.db
+      DOWNLOADS_DIR: /app/data/downloads
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-change_me_in_production_privatedl_secret}
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - redis
+
+volumes:
+  privatedl_redis:

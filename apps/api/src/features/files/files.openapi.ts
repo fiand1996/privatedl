@@ -1,0 +1,81 @@
+import type { RouteDoc } from "../../common/openapi/helpers.js";
+import {
+  BatchFileEntriesDeleteSchema,
+  BatchFileEntriesTransferSchema,
+  BatchFileEntriesZipSchema,
+  CreateDirectorySchema,
+  FileBrowseQuerySchema,
+  FileDownloadQuerySchema,
+  FileThumbnailQuerySchema,
+  RenameFileEntrySchema,
+} from "./dto/files.dto.js";
+
+export const filesOpenApiRoutes: RouteDoc[] = [
+  {
+    method: "get",
+    path: "/files/browse",
+    tag: "File Manager",
+    summary: "Browse directories and files inside the user's download root",
+    querySchema: FileBrowseQuerySchema,
+  },
+  {
+    method: "get",
+    path: "/files/download",
+    tag: "File Manager",
+    summary: "Stream or download a single file with HTTP Range support",
+    querySchema: FileDownloadQuerySchema,
+    responseContentType: "application/octet-stream",
+  },
+  {
+    method: "get",
+    path: "/files/thumbnail",
+    tag: "File Manager",
+    summary: "Generate and stream a cached thumbnail preview for an image or video file",
+    querySchema: FileThumbnailQuerySchema,
+    responseContentType: "image/jpeg",
+  },
+  {
+    method: "post",
+    path: "/files/mkdir",
+    tag: "File Manager",
+    summary: "Create a subdirectory inside the user's download root",
+    bodySchema: CreateDirectorySchema,
+    status: 201,
+  },
+  {
+    method: "patch",
+    path: "/files/rename",
+    tag: "File Manager",
+    summary: "Rename a file or directory",
+    bodySchema: RenameFileEntrySchema,
+  },
+  {
+    method: "post",
+    path: "/files/entries/move",
+    tag: "File Manager",
+    summary: "Move files and/or folders to another directory",
+    bodySchema: BatchFileEntriesTransferSchema,
+  },
+  {
+    method: "post",
+    path: "/files/entries/copy",
+    tag: "File Manager",
+    summary: "Copy files and/or folders to another directory",
+    bodySchema: BatchFileEntriesTransferSchema,
+  },
+  {
+    method: "post",
+    path: "/files/entries/delete",
+    tag: "File Manager",
+    summary: "Permanently delete selected files and/or folders",
+    bodySchema: BatchFileEntriesDeleteSchema,
+  },
+  {
+    method: "post",
+    path: "/files/entries/download-zip",
+    tag: "File Manager",
+    summary: "Download selected files and/or folders as a streamed ZIP archive",
+    bodySchema: BatchFileEntriesZipSchema,
+    responseContentType: "application/zip",
+  },
+];
