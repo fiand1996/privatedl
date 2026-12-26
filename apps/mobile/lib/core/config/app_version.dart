@@ -35,7 +35,7 @@ class ParsedSemver {
 String normalizeSemverString(String raw) {
   return raw
       .trim()
-      .replaceFirst(RegExp(r'^(?:mobile-|ml-)?v', caseSensitive: false), '');
+      .replaceFirst(RegExp(r'^(?:mobile-)?v', caseSensitive: false), '');
 }
 
 ParsedSemver? parseSemver(String raw) {

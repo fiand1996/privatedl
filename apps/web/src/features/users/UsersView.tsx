@@ -676,7 +676,7 @@ export const UsersView: React.FC = () => {
         onClose={() => setDeletingUser(null)}
         onConfirm={handleDeleteUser}
         title="Delete User Account"
-        description={`Are you sure you want to delete user "${deletingUser?.username}"? All associated data (items, API keys) will be permanently purged.`}
+        description={`Are you sure you want to delete user "${deletingUser?.username}"? All associated data (downloads, watches, site profiles, proxies, and API keys) will be permanently purged.`}
         isDestructive
         confirmLabel="Delete User"
         isLoading={deleting}

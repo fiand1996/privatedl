@@ -6,7 +6,7 @@ Source of truth for AI agents and contributors working on **PrivateDL**.
 
 ## 1. Mission & Core Downloader Rule (READ THIS FIRST!)
 
-**PrivateDL** is a self-hosted media downloader and personal File Manager powered by **`yt-dlp`** and **`gallery-dl`**.
+**PrivateDL** is a self-hosted media downloader and personal File Manager built around **`yt-dlp`** and **`gallery-dl`**.
 
 ### NON-NEGOTIABLE ARCHITECTURE RULE: Native CLI Execution Only
 

@@ -1,14 +1,14 @@
 # PrivateDL
 
-A self-hosted media downloader and personal file manager powered by **`yt-dlp`** and **`gallery-dl`**, with a Web UI and native Android/iOS mobile app.
+A self-hosted media downloader and personal file manager built around **`yt-dlp`** and **`gallery-dl`**, with a Web UI and native Android/iOS mobile app.
 
-![PrivateGL Explore View](./docs/screenshot/dashboard.png)
+![PrivateDL Dashboard](./docs/screenshot/dashboard.png)
 
 ---
 
 ## ✨ Key Features
 
-- **Smart Media Downloads**: Download videos, audio, and multi-image galleries with automatic engine selection, live progress & log viewing, clean cancellation, and automatic resume on retry.
+- **Media Downloads**: Download videos, audio, and multi-image galleries with automatic engine selection, live progress & log viewing, clean cancellation, and automatic resume on retry.
 - **Scheduled Watchlist**: Follow channels, playlists, or galleries on a custom schedule so new content is downloaded automatically.
 - **Personal File Manager**: Browse and organize your downloads in a private per-user workspace with media thumbnails, direct streaming, folder management, batch move/copy, and multi-file ZIP downloads.
 - **Per-User Rotating Proxies**: Manage your own HTTP/SOCKS proxy pool with single or bulk import, automatic rotation, connectivity & exit-IP checks, and cooldown for failing proxies.

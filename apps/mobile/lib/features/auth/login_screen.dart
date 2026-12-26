@@ -170,7 +170,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     return AuthShell(
       subtitle: isTwoFactor
           ? 'Two-Factor Verification'
-          : 'Self-hosted Photo & Video Gallery',
+          : 'Self-hosted Media Downloader & File Manager',
       footerText: 'Accounts are provisioned by your PrivateDL administrator',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -322,7 +322,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             ],
             const SizedBox(height: 20),
             AuthPrimaryButton(
-              label: 'Sign In to Gallery',
+              label: 'Sign In',
               loading: _loading,
               onPressed: _oidcLoading ? null : _submitPassword,
             ),
@@ -402,7 +402,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               style: TextStyle(fontSize: 14, color: p.contentPrimary),
               decoration: authInputDecoration(
                 context,
-                hintText: 'pgl_...',
+                hintText: 'app_live_...',
                 prefixIcon: Icons.vpn_key_outlined,
                 suffixIcon: IconButton(
                   tooltip: _showApiKey ? 'Hide API key' : 'Show API key',
