@@ -126,7 +126,7 @@ export const ApiKeysView: React.FC = () => {
             <span>API Keys</span>
           </>
         }
-        description="Manage scoped API tokens for external integrations, CLI utilities, and bots."
+        description="Manage personal API keys for external integrations, scripts, and dashboards."
         actions={
           <Button
             variant="primary"

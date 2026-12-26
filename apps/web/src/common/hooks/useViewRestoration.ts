@@ -6,7 +6,7 @@ const MAX_SCROLL_CACHE_ENTRIES = 64;
 
 /**
  * Bounded LRU map that evicts the least-recently-used key once capacity is
- * exceeded, preventing unbounded memory growth on large multi-folder libraries.
+ * exceeded, preventing unbounded memory growth across deep directory navigation.
  */
 export class BoundedLruMap<T> {
   private readonly map = new Map<string, T>();
@@ -66,7 +66,7 @@ export class BoundedLruMap<T> {
 const scrollPositions = new BoundedLruMap<number>(MAX_SCROLL_CACHE_ENTRIES);
 const viewStateCache = new BoundedLruMap<unknown>(MAX_VIEW_CACHE_ENTRIES);
 const cacheClearListeners = new Set<() => void>();
-const cacheDirtyListeners = new Set<(spaceId: string | null) => void>();
+const cacheDirtyListeners = new Set<(scopeKey: string | null) => void>();
 
 export function registerRestorationClearListener(listener: () => void): () => void {
   cacheClearListeners.add(listener);
@@ -76,7 +76,7 @@ export function registerRestorationClearListener(listener: () => void): () => vo
 }
 
 export function registerRestorationDirtyListener(
-  listener: (spaceId: string | null) => void,
+  listener: (scopeKey: string | null) => void,
 ): () => void {
   cacheDirtyListeners.add(listener);
   return () => {
@@ -84,9 +84,9 @@ export function registerRestorationDirtyListener(
   };
 }
 
-export function markRestorationCachesDirty(spaceId: string | null): void {
+export function markRestorationCachesDirty(scopeKey: string | null): void {
   for (const listener of cacheDirtyListeners) {
-    listener(spaceId);
+    listener(scopeKey);
   }
 }
 
@@ -199,14 +199,14 @@ export function restoreScrollElementResilient(
 export interface UseViewRestorationOptions {
   /**
    * "pop" (default): restore cached state only on browser Back/Forward.
-   * "always": restore cached state whenever this Space route key exists in LRU.
+   * "always": restore cached state whenever this route key exists in LRU.
    */
   restorePolicy?: "pop" | "always";
 }
 
 /**
  * Universal hook to save & restore both View State (data items) and Scroll Position
- * across navigation (e.g. clicking a photo/album/folder and pressing browser Back).
+ * across navigation (e.g. opening a folder and pressing browser Back).
  */
 export function useViewRestoration<
   TState,
@@ -257,7 +257,7 @@ export function useViewRestoration<
         ? cachedState
         : resolveFreshInitial();
 
-  // Handle routeKey changes when the component stays mounted (e.g. ExploreCategoryView -> ExploreCategoryView)
+  // Handle routeKey changes when the component stays mounted (e.g. switching folders via query params)
   useEffect(() => {
     if (prevRouteKeyRef.current !== routeKey) {
       prevRouteKeyRef.current = routeKey;

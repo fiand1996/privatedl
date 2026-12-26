@@ -17,7 +17,8 @@ export const eventsOpenApiRoutes: RouteDoc[] = [
     auth: false,
     params: [queryParam("token", { type: "string" }, "Optional JWT token for authenticated SSE updates")],
     responseContentType: "text/event-stream",
-    responseDescription: "SSE stream emitting scan, media, tag, people, and ML events",
+    responseDescription:
+      "SSE stream emitting download progress/status, file change, user, and system notice events",
   },
   {
     method: "post",

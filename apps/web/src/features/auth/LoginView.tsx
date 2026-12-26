@@ -171,7 +171,7 @@ export const LoginView: React.FC = () => {
                 ? "Initial Server Setup"
                 : challengeToken
                   ? "Two-Factor Verification"
-                  : "Self-hosted Photo & Video Gallery"}
+                  : "Self-hosted Media Downloader & File Manager"}
             </p>
           </div>
 
@@ -334,7 +334,7 @@ export const LoginView: React.FC = () => {
                 >
                   {needsSetup
                     ? "Create Administrator Account"
-                    : "Sign In to Gallery"}
+                    : "Sign In"}
                 </Button>
               </form>
 

@@ -157,7 +157,7 @@ export function buildOpenApiSpec(): Record<string, unknown> {
       title: "PrivateDL API",
       version: CONFIG.APP_VERSION,
       description:
-        "REST API documentation for PrivateDL — self-hosted media downloader powered by native yt-dlp & gallery-dl background jobs with a per-user File Manager.",
+        "REST API documentation for PrivateDL — self-hosted media downloader using native yt-dlp & gallery-dl background jobs with a per-user File Manager.",
     },
     servers: [{ url: "/", description: "Current server" }],
     components: {

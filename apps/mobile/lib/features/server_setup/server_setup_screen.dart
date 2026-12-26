@@ -88,13 +88,13 @@ class _ServerSetupScreenState extends ConsumerState<ServerSetupScreen> {
             style: TextStyle(fontSize: 14, color: p.contentPrimary),
             decoration: authInputDecoration(
               context,
-              hintText: 'https://photos.example.com',
+              hintText: 'https://dl.example.com',
               prefixIcon: Icons.dns_outlined,
             ),
           ),
           const SizedBox(height: 8),
           Text(
-            'Example: http://192.168.1.50:4000 or https://gallery.example.com',
+            'Example: http://192.168.1.50:3312 or https://dl.example.com',
             style: TextStyle(
               fontSize: 12,
               height: 1.35,

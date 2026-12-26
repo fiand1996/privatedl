@@ -150,6 +150,6 @@ The API loads environment variables from the process environment first, then fal
 
 ## 5. Health Check & Troubleshooting
 
-- **Check API & Binary Status**: `GET http://localhost:3312/api/v1/health` returns database status, Redis status, queue counts, and availability/versions of `yt-dlp`, `gallery-dl`, and `ffmpeg`.
+- **Check API & Binary Status**: `GET http://localhost:3312/api/v1/health` returns database status, Redis status, and availability/versions of `yt-dlp`, `gallery-dl`, and `ffmpeg` (admin queue counts are available at `GET /api/v1/health/jobs`).
 - **Redis Offline**: If Redis is unreachable on startup, the HTTP API still boots for browsing files and settings, while download queueing/workers wait until Redis is available.
 - **First Account**: The first user registered on a fresh instance automatically becomes `admin` and closes public self-registration (additional users can be created from **Admin → User Accounts** or via OIDC/SSO).

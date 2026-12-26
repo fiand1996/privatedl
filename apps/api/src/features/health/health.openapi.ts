@@ -32,7 +32,7 @@ export const healthOpenApiRoutes: RouteDoc[] = [
     method: "get",
     path: "/health/jobs",
     tag: "Health",
-    summary: "Get background queue counts, active scans, and maintenance settings",
+    summary: "Get BullMQ queue counts, recent failed jobs, and CLI binary status",
     auth: true,
     role: "admin",
   },
