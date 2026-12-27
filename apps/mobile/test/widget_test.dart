@@ -19,6 +19,7 @@ import 'package:privatedl/core/services/device_download_service.dart';
 import 'package:privatedl/core/storage/secure_store.dart';
 import 'package:privatedl/features/auth/auth_provider.dart';
 import 'package:privatedl/features/files/file_manager_screen.dart';
+import 'package:privatedl/features/files/file_preview_screen.dart';
 import 'package:privatedl/features/shell/home_shell_screen.dart';
 
 class _FakeStorage extends SecureTokenStorage {
@@ -72,6 +73,14 @@ class _FakeApiClient extends PrivateDlApiClient {
   }
 
   final List<String> downloadedPaths = [];
+
+  @override
+  Future<String> fetchFileText(
+    String relativePath, {
+    CancelToken? cancelToken,
+  }) async {
+    return 'Hello from PrivateDL preview';
+  }
 
   @override
   Future<File> downloadFileToTemp(
@@ -283,8 +292,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Single file tap downloads directly to Download/PrivateDL
-    await tester.tap(find.text('cover.jpg'));
+    // Direct download button on file row saves directly to Download/PrivateDL
+    await tester.tap(find.byTooltip('Download'));
     await waitForFinder(find.text('Saved to Download/PrivateDL/cover.jpg'));
 
     expect(fakeDeviceDownloads.savedNames, ['cover.jpg']);
@@ -305,6 +314,109 @@ void main() {
 
     expect(fakeDeviceDownloads.savedNames, ['video.mp4', 'cover.jpg']);
     expect(find.text('Saved 2 files to Download/PrivateDL'), findsOneWidget);
+  });
+
+  testWidgets('FileManager opens preview lightbox for files and supports text preview',
+      (tester) async {
+    final fakeApi = _FakeApiClient();
+    final fakeDeviceDownloads = _FakeDeviceDownloadService();
+
+    const files = [
+      FileEntry(
+        name: 'notes.txt',
+        path: 'notes.txt',
+        kind: FileEntryKind.file,
+        sizeBytes: 28,
+        modifiedAt: '2026-01-01T00:00:00Z',
+        extension: 'txt',
+        mimeType: 'text/plain',
+        category: FileCategory.document,
+      ),
+      FileEntry(
+        name: 'archive.zip',
+        path: 'archive.zip',
+        kind: FileEntryKind.file,
+        sizeBytes: 4096,
+        modifiedAt: '2026-01-01T00:00:00Z',
+        extension: 'zip',
+        mimeType: 'application/zip',
+        category: FileCategory.archive,
+      ),
+    ];
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureStorageProvider.overrideWithValue(_FakeStorage()),
+          apiClientProvider.overrideWithValue(fakeApi),
+          deviceDownloadServiceProvider.overrideWithValue(fakeDeviceDownloads),
+          authProvider.overrideWith(_AuthedNotifier.new),
+        ],
+        child: const MaterialApp(
+          home: FilePreviewScreen(files: files, initialIndex: 0),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('notes.txt'), findsOneWidget);
+    expect(find.text('Hello from PrivateDL preview'), findsOneWidget);
+    expect(find.text('1 / 2'), findsOneWidget);
+
+    await tester.tap(find.text('Next'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('archive.zip'), findsWidgets);
+    expect(find.text('2 / 2'), findsOneWidget);
+    expect(
+      find.text('Preview is not available for this file type.'),
+      findsOneWidget,
+    );
+  });
+
+  test('resolveFilePreviewKind classifies supported file types accurately', () {
+    FileEntry mk(String name, String ext, String mime, FileCategory cat) =>
+        FileEntry(
+          name: name,
+          path: name,
+          kind: FileEntryKind.file,
+          sizeBytes: 100,
+          modifiedAt: '2026-01-01T00:00:00Z',
+          extension: ext,
+          mimeType: mime,
+          category: cat,
+        );
+
+    expect(
+      resolveFilePreviewKind(mk('a.jpg', 'jpg', 'image/jpeg', FileCategory.image)),
+      FilePreviewKind.image,
+    );
+    expect(
+      resolveFilePreviewKind(mk('b.mp4', 'mp4', 'video/mp4', FileCategory.video)),
+      FilePreviewKind.video,
+    );
+    expect(
+      resolveFilePreviewKind(mk('c.mp3', 'mp3', 'audio/mpeg', FileCategory.audio)),
+      FilePreviewKind.audio,
+    );
+    expect(
+      resolveFilePreviewKind(
+        mk('d.pdf', 'pdf', 'application/pdf', FileCategory.document),
+      ),
+      FilePreviewKind.pdf,
+    );
+    expect(
+      resolveFilePreviewKind(
+        mk('e.json', 'json', 'application/json', FileCategory.document),
+      ),
+      FilePreviewKind.text,
+    );
+    expect(
+      resolveFilePreviewKind(
+        mk('f.zip', 'zip', 'application/zip', FileCategory.archive),
+      ),
+      FilePreviewKind.unsupported,
+    );
   });
 
   test('DeviceDownloadService infers MIME types accurately', () {

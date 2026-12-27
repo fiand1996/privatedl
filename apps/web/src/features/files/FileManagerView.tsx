@@ -43,6 +43,7 @@ import { Input } from "../../common/components/ui/Input";
 import { Modal } from "../../common/components/ui/Modal";
 import { SearchInput } from "../../common/components/ui/SearchInput";
 import { Skeleton } from "../../common/components/ui/Skeleton";
+import { FilePreviewLightbox } from "./FilePreviewLightbox";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -189,6 +190,7 @@ export const FileManagerView: React.FC = () => {
   const [deleteConfirmPaths, setDeleteConfirmPaths] = useState<string[] | null>(
     null,
   );
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadDirectory = useCallback(
@@ -235,6 +237,7 @@ export const FileManagerView: React.FC = () => {
   );
 
   const navigateToPath = (nextPath: string) => {
+    setPreviewPath(null);
     if (nextPath) {
       setSearchParams({ path: nextPath });
     } else {
@@ -284,11 +287,14 @@ export const FileManagerView: React.FC = () => {
     if (!renameTarget || !renameValue.trim()) return;
     setBusy(true);
     try {
-      await api.files.rename({
+      const res = await api.files.rename({
         path: renameTarget.path,
         newName: renameValue.trim(),
       });
       toast.success("Renamed successfully");
+      if (previewPath === renameTarget.path) {
+        setPreviewPath(res.newPath);
+      }
       setRenameTarget(null);
       setSelectedPaths(new Set());
       void loadDirectory(true);
@@ -351,8 +357,22 @@ export const FileManagerView: React.FC = () => {
     if (!deleteConfirmPaths || deleteConfirmPaths.length === 0) return;
     setBusy(true);
     try {
-      const res = await api.files.delete({ paths: deleteConfirmPaths });
+      const pathsToDelete = deleteConfirmPaths;
+      const res = await api.files.delete({ paths: pathsToDelete });
       toast.success(`Deleted ${res.deletedCount} item(s)`);
+      if (previewPath && pathsToDelete.includes(previewPath)) {
+        const currentFiles = data?.files ?? [];
+        const deletedSet = new Set(pathsToDelete);
+        const currentIdx = currentFiles.findIndex((f) => f.path === previewPath);
+        const remaining = currentFiles.filter((f) => !deletedSet.has(f.path));
+        if (remaining.length === 0) {
+          setPreviewPath(null);
+        } else {
+          const nextEntry =
+            remaining[Math.min(Math.max(currentIdx, 0), remaining.length - 1)];
+          setPreviewPath(nextEntry.path);
+        }
+      }
       setDeleteConfirmPaths(null);
       setSelectedPaths(new Set());
       void loadDirectory(true);
@@ -570,11 +590,7 @@ export const FileManagerView: React.FC = () => {
                       if (isDir) {
                         navigateToPath(entry.path);
                       } else {
-                        window.open(
-                          api.files.getDownloadUrl(entry.path, true),
-                          "_blank",
-                          "noopener,noreferrer",
-                        );
+                        setPreviewPath(entry.path);
                       }
                     }}
                     className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
@@ -682,11 +698,7 @@ export const FileManagerView: React.FC = () => {
                     if (isDir) {
                       navigateToPath(entry.path);
                     } else {
-                      window.open(
-                        api.files.getDownloadUrl(entry.path, true),
-                        "_blank",
-                        "noopener,noreferrer",
-                      );
+                      setPreviewPath(entry.path);
                     }
                   }}
                   className="flex flex-col items-center text-center gap-2 cursor-pointer w-full"
@@ -911,6 +923,18 @@ export const FileManagerView: React.FC = () => {
           </div>
         </div>
       </Modal>
+
+      {/* File Preview Lightbox */}
+      <FilePreviewLightbox
+        files={data?.files ?? []}
+        activePath={previewPath}
+        onClose={() => setPreviewPath(null)}
+        onNavigate={(nextPath) => setPreviewPath(nextPath)}
+        onDelete={(entry) => setDeleteConfirmPaths([entry.path])}
+        suspendKeyboard={Boolean(
+          deleteConfirmPaths || renameTarget || transferMode || mkdirOpen,
+        )}
+      />
 
       {/* Confirm Delete Dialog */}
       <ConfirmDialog
