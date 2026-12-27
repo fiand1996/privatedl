@@ -18,6 +18,8 @@ enum _TransferMode { download, share }
 
 enum _FileRowAction { download, share, rename, delete }
 
+enum _FileViewMode { list, grid }
+
 class _FileTransferState {
   const _FileTransferState({
     required this.mode,
@@ -60,6 +62,7 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
 
   String _currentPath = '';
   FileSortOption _sort = FileSortOption.nameAsc;
+  _FileViewMode _viewMode = _FileViewMode.list;
   FileBrowseResponse? _data;
   bool _loading = true;
   String? _error;
@@ -134,6 +137,28 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
     if (deletedAny == true && mounted) {
       _cache.clear();
       _loadPath(_currentPath, silent: true);
+    }
+  }
+
+  void _toggleEntrySelection(String path) {
+    setState(() {
+      if (_selectedPaths.contains(path)) {
+        _selectedPaths.remove(path);
+      } else {
+        _selectedPaths.add(path);
+      }
+    });
+  }
+
+  void _handleEntryTap(FileEntry entry) {
+    if (_selectedPaths.isNotEmpty) {
+      _toggleEntrySelection(entry.path);
+      return;
+    }
+    if (entry.isDirectory) {
+      _navigateTo(entry.path);
+    } else {
+      _openPreview(entry);
     }
   }
 
@@ -263,6 +288,165 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
                   color: p.contentPrimary,
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGridThumbnail(AppPalette p, FileEntry entry) {
+    final fallback = Container(
+      color: p.canvas.withValues(alpha: 0.45),
+      alignment: Alignment.center,
+      child: Icon(
+        _iconForEntry(entry),
+        color: _colorForEntry(p, entry),
+        size: 36,
+      ),
+    );
+
+    final isPreviewable = !entry.isDirectory &&
+        (entry.category == FileCategory.image ||
+            entry.category == FileCategory.video);
+    if (!isPreviewable) return fallback;
+
+    final api = ref.read(apiClientProvider);
+    final thumbUrl = api.buildFileThumbnailUrl(entry.path, size: 320);
+    if (thumbUrl == null) return fallback;
+    final isVideo = entry.category == FileCategory.video;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Image.network(
+          thumbUrl,
+          headers: api.authHeaders,
+          fit: BoxFit.cover,
+          cacheWidth: 320,
+          errorBuilder: (_, _, _) => fallback,
+        ),
+        if (isVideo)
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: p.canvas.withValues(alpha: 0.72),
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: Icon(
+                Icons.play_arrow_rounded,
+                size: 18,
+                color: p.contentPrimary,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildGridCard(AppPalette p, FileEntry entry) {
+    final selected = _selectedPaths.contains(entry.path);
+    final inSelectionMode = _selectedPaths.isNotEmpty;
+
+    return Material(
+      color: selected ? p.accent.withValues(alpha: 0.14) : p.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: selected ? p.accent : p.borderSubtle,
+          width: selected ? 1.5 : 1,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _handleEntryTap(entry),
+        onLongPress: () => _toggleEntrySelection(entry.path),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      _buildGridThumbnail(p, entry),
+                      if (inSelectionMode)
+                        Positioned(
+                          top: 6,
+                          left: 6,
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? p.accent
+                                  : p.canvas.withValues(alpha: 0.72),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: selected ? p.accent : p.contentMuted,
+                                width: 1.5,
+                              ),
+                            ),
+                            alignment: Alignment.center,
+                            child: selected
+                                ? Icon(
+                                    Icons.check_rounded,
+                                    size: 14,
+                                    color: p.accentForeground,
+                                  )
+                                : null,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 2, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          entry.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: p.contentPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          entry.isDirectory
+                              ? '${entry.childCount ?? 0} items'
+                              : _formatBytes(entry.sizeBytes),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: p.contentMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (!inSelectionMode) _buildRowMenu(p, entry),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -1007,6 +1191,26 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
                     ),
                   ),
                 ),
+                IconButton(
+                  tooltip: _viewMode == _FileViewMode.list
+                      ? 'Grid view'
+                      : 'List view',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    _viewMode == _FileViewMode.list
+                        ? Icons.grid_view_rounded
+                        : Icons.view_list_rounded,
+                    size: 20,
+                    color: p.contentSecondary,
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _viewMode = _viewMode == _FileViewMode.list
+                          ? _FileViewMode.grid
+                          : _FileViewMode.list;
+                    });
+                  },
+                ),
                 PopupMenuButton<FileSortOption>(
                   tooltip: 'Sort',
                   icon: Icon(Icons.sort, size: 20, color: p.contentSecondary),
@@ -1131,108 +1335,106 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
                                 ),
                               ],
                             )
-                          : ListView.separated(
-                              padding: const EdgeInsets.only(bottom: 80),
-                              itemCount: entries.length,
-                              separatorBuilder: (_, _) => Divider(
-                                height: 1,
-                                color: p.borderSubtle,
-                              ),
-                              itemBuilder: (ctx, idx) {
-                                final entry = entries[idx];
-                                final selected =
-                                    _selectedPaths.contains(entry.path);
-                                return ListTile(
-                                  selected: selected,
-                                  selectedTileColor:
-                                      p.accent.withValues(alpha: 0.12),
-                                  leading: _buildEntryLeading(p, entry),
-                                  title: Text(
-                                    entry.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                          : _viewMode == _FileViewMode.grid
+                              ? GridView.builder(
+                                  physics:
+                                      const AlwaysScrollableScrollPhysics(),
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    12,
+                                    12,
+                                    88,
                                   ),
-                                  subtitle: Text(
-                                    entry.isDirectory
-                                        ? '${entry.childCount ?? 0} items'
-                                        : _formatBytes(entry.sizeBytes),
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: p.contentMuted,
-                                    ),
+                                  gridDelegate:
+                                      const SliverGridDelegateWithMaxCrossAxisExtent(
+                                    maxCrossAxisExtent: 200,
+                                    mainAxisSpacing: 10,
+                                    crossAxisSpacing: 10,
+                                    childAspectRatio: 0.88,
                                   ),
-                                  trailing: _selectedPaths.isNotEmpty
-                                      ? Checkbox(
-                                          value: selected,
-                                          onChanged: (_) => setState(() {
-                                            if (selected) {
-                                              _selectedPaths.remove(entry.path);
-                                            } else {
-                                              _selectedPaths.add(entry.path);
-                                            }
-                                          }),
-                                        )
-                                      : entry.isDirectory
-                                          ? Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                _buildRowMenu(p, entry),
-                                                Icon(
-                                                  Icons.chevron_right,
-                                                  color: p.contentSubtle,
-                                                ),
-                                              ],
+                                  itemCount: entries.length,
+                                  itemBuilder: (ctx, idx) =>
+                                      _buildGridCard(p, entries[idx]),
+                                )
+                              : ListView.separated(
+                                  padding: const EdgeInsets.only(bottom: 80),
+                                  itemCount: entries.length,
+                                  separatorBuilder: (_, _) => Divider(
+                                    height: 1,
+                                    color: p.borderSubtle,
+                                  ),
+                                  itemBuilder: (ctx, idx) {
+                                    final entry = entries[idx];
+                                    final selected =
+                                        _selectedPaths.contains(entry.path);
+                                    return ListTile(
+                                      selected: selected,
+                                      selectedTileColor:
+                                          p.accent.withValues(alpha: 0.12),
+                                      leading: _buildEntryLeading(p, entry),
+                                      title: Text(
+                                        entry.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      subtitle: Text(
+                                        entry.isDirectory
+                                            ? '${entry.childCount ?? 0} items'
+                                            : _formatBytes(entry.sizeBytes),
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: p.contentMuted,
+                                        ),
+                                      ),
+                                      trailing: _selectedPaths.isNotEmpty
+                                          ? Checkbox(
+                                              value: selected,
+                                              onChanged: (_) =>
+                                                  _toggleEntrySelection(
+                                                entry.path,
+                                              ),
                                             )
-                                          : Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                IconButton(
-                                                  tooltip: 'Download',
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  icon: const Icon(
-                                                    Icons.download_outlined,
-                                                    size: 20,
-                                                  ),
-                                                  onPressed: _transferState !=
-                                                          null
-                                                      ? null
-                                                      : () => _downloadEntries(
-                                                          [entry],
-                                                        ),
+                                          : entry.isDirectory
+                                              ? Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    _buildRowMenu(p, entry),
+                                                    Icon(
+                                                      Icons.chevron_right,
+                                                      color: p.contentSubtle,
+                                                    ),
+                                                  ],
+                                                )
+                                              : Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    IconButton(
+                                                      tooltip: 'Download',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      icon: const Icon(
+                                                        Icons.download_outlined,
+                                                        size: 20,
+                                                      ),
+                                                      onPressed:
+                                                          _transferState != null
+                                                              ? null
+                                                              : () =>
+                                                                  _downloadEntries(
+                                                                    [entry],
+                                                                  ),
+                                                    ),
+                                                    _buildRowMenu(p, entry),
+                                                  ],
                                                 ),
-                                                _buildRowMenu(p, entry),
-                                              ],
-                                            ),
-                                  onLongPress: () {
-                                    setState(() {
-                                      if (selected) {
-                                        _selectedPaths.remove(entry.path);
-                                      } else {
-                                        _selectedPaths.add(entry.path);
-                                      }
-                                    });
+                                      onLongPress: () =>
+                                          _toggleEntrySelection(entry.path),
+                                      onTap: () => _handleEntryTap(entry),
+                                    );
                                   },
-                                  onTap: () {
-                                    if (_selectedPaths.isNotEmpty) {
-                                      setState(() {
-                                        if (selected) {
-                                          _selectedPaths.remove(entry.path);
-                                        } else {
-                                          _selectedPaths.add(entry.path);
-                                        }
-                                      });
-                                      return;
-                                    }
-                                    if (entry.isDirectory) {
-                                      _navigateTo(entry.path);
-                                    } else {
-                                      _openPreview(entry);
-                                    }
-                                  },
-                                );
-                              },
-                            ),
+                                ),
             ),
           ),
         ],

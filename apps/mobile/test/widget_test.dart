@@ -316,6 +316,59 @@ void main() {
     expect(find.text('Saved 2 files to Download/PrivateDL'), findsOneWidget);
   });
 
+  testWidgets('FileManager toggles List/Grid view and preserves selection & actions',
+      (tester) async {
+    final fakeApi = _FakeApiClient();
+    final fakeDeviceDownloads = _FakeDeviceDownloadService();
+
+    Future<void> waitForFinder(Finder finder) async {
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        if (finder.evaluate().isNotEmpty) return;
+      }
+    }
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureStorageProvider.overrideWithValue(_FakeStorage()),
+          apiClientProvider.overrideWithValue(fakeApi),
+          deviceDownloadServiceProvider.overrideWithValue(fakeDeviceDownloads),
+          authProvider.overrideWith(_AuthedNotifier.new),
+        ],
+        child: const MaterialApp(home: FileManagerScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Switch from List to Grid view
+    expect(find.byType(GridView), findsNothing);
+    await tester.tap(find.byTooltip('Grid view'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(GridView), findsOneWidget);
+    expect(find.text('YouTube'), findsOneWidget);
+    expect(find.text('cover.jpg'), findsOneWidget);
+
+    // Multi-select in Grid view, switch back to List (selection preserved), then download
+    await tester.longPress(find.text('cover.jpg'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 selected'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('List view'));
+    await tester.pumpAndSettle();
+    expect(find.byType(GridView), findsNothing);
+    expect(find.text('1 selected'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Download to Download/PrivateDL'));
+    await waitForFinder(find.text('Saved to Download/PrivateDL/cover.jpg'));
+
+    expect(fakeDeviceDownloads.savedNames, ['cover.jpg']);
+  });
+
   testWidgets('FileManager opens preview lightbox for files and supports text preview',
       (tester) async {
     final fakeApi = _FakeApiClient();
