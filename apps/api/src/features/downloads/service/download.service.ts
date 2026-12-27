@@ -225,7 +225,11 @@ export class DownloadService {
       .returning()
       .get();
 
-    cancelActiveDownload(jobId);
+    const wasActive = cancelActiveDownload(jobId);
+    if (!wasActive) {
+      downloadLogStore.append(jobId, "system", "Download cancelled by user");
+      downloadLogStore.markCompleted(jobId, DownloadStatus.CANCELLED);
+    }
     await removeBullMqJobsForDownload(jobId);
 
     sseManager.sendToUser(userId, SseEventType.DOWNLOAD_CANCELLED, {
@@ -349,6 +353,7 @@ export class DownloadService {
     cancelActiveDownload(jobId);
 
     db.delete(downloadJobs).where(eq(downloadJobs.id, jobId)).run();
+    downloadLogStore.markCompleted(jobId, DownloadStatus.CANCELLED);
     downloadLogStore.clear(jobId);
     await removeBullMqJobsForDownload(jobId);
 

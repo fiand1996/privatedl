@@ -18,11 +18,13 @@ export interface DownloadLogEntry {
 }
 
 type LogListener = (entry: DownloadLogEntry) => void;
+type CompleteListener = (status: string) => void;
 
 interface JobLogBucket {
   entries: DownloadLogEntry[];
   nextSeq: number;
   listeners: Set<LogListener>;
+  completeListeners: Set<CompleteListener>;
   updatedAt: number;
   completedAt: number | null;
 }
@@ -49,6 +51,7 @@ class DownloadLogStore {
         entries: [],
         nextSeq: 1,
         listeners: new Set(),
+        completeListeners: new Set(),
         updatedAt: Date.now(),
         completedAt: null,
       };
@@ -118,29 +121,49 @@ class DownloadLogStore {
     return bucket ? [...bucket.entries] : [];
   }
 
-  markCompleted(jobId: string): void {
+  markCompleted(jobId: string, finalStatus = "completed"): void {
     const bucket = this.buckets.get(jobId);
     if (!bucket) return;
     bucket.completedAt = Date.now();
     bucket.updatedAt = bucket.completedAt;
+    const listeners = Array.from(bucket.completeListeners);
+    bucket.completeListeners.clear();
+    for (const onComplete of listeners) {
+      try {
+        onComplete(finalStatus);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
   }
 
   clear(jobId: string): void {
     const bucket = this.buckets.get(jobId);
     if (!bucket) return;
     bucket.entries = [];
-    if (bucket.listeners.size === 0) {
+    if (bucket.listeners.size === 0 && bucket.completeListeners.size === 0) {
       this.buckets.delete(jobId);
     }
   }
 
-  subscribe(jobId: string, listener: LogListener): () => void {
+  subscribe(
+    jobId: string,
+    listener: LogListener,
+    onComplete?: CompleteListener,
+  ): () => void {
     const bucket = this.getOrCreateBucket(jobId);
     bucket.listeners.add(listener);
+    if (onComplete) {
+      bucket.completeListeners.add(onComplete);
+    }
     return () => {
       bucket.listeners.delete(listener);
+      if (onComplete) {
+        bucket.completeListeners.delete(onComplete);
+      }
       if (
         bucket.listeners.size === 0 &&
+        bucket.completeListeners.size === 0 &&
         bucket.completedAt !== null &&
         Date.now() - bucket.completedAt > COMPLETED_JOB_TTL_MS
       ) {

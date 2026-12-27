@@ -17,9 +17,10 @@ import {
   startWatchScheduler,
   stopWatchScheduler,
 } from "./features/watches/workers/watch.scheduler.js";
-import { getRedisConnection } from "./common/queue/index.js";
+import { downloadQueue, getRedisConnection } from "./common/queue/index.js";
 import { sseManager } from "./common/sse/sse-manager.js";
 import { createScopedLogger } from "./common/logger/index.js";
+import { withTimeout } from "./common/utils/async.utils.js";
 
 const log = createScopedLogger("Bootstrap");
 
@@ -78,17 +79,45 @@ async function bootstrap() {
     if (isShuttingDown) return;
     isShuttingDown = true;
     log.info({ signal }, "Shutting down gracefully...");
+
+    const forceExitTimer = setTimeout(() => {
+      log.warn({ signal }, "Graceful shutdown timed out; closing SQLite and exiting");
+      try {
+        sqlite.close();
+      } catch {
+        // ignore sqlite close error
+      }
+      process.exit(1);
+    }, 14_000);
+    forceExitTimer.unref();
+
     sseManager.destroy();
     stopWatchScheduler();
     server.close(async () => {
       await closeDownloadWorker();
+      await withTimeout(downloadQueue.close().catch(() => {}), 2000, undefined);
       try {
         const redis = getRedisConnection();
-        await redis.quit();
+        const quitOk = await withTimeout(
+          redis
+            .quit()
+            .then(() => true)
+            .catch(() => false),
+          2000,
+          false,
+        );
+        if (!quitOk) {
+          redis.disconnect();
+        }
       } catch {
         // ignore redis quit error
       }
-      sqlite.close();
+      try {
+        sqlite.close();
+      } catch {
+        // ignore sqlite close error
+      }
+      clearTimeout(forceExitTimer);
       log.info("Server closed successfully");
       process.exit(0);
     });

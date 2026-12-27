@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { and, eq, inArray } from "drizzle-orm";
@@ -7,6 +8,7 @@ import { DownloadEngine } from "@repo/contracts";
 import { resolveDownloadsRootDir } from "../../../common/config/index.js";
 import { db } from "../../../common/db/index.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
+import { mapWithConcurrency } from "../../../common/utils/async.utils.js";
 import { downloadArchiveEntries } from "../schema/download.schema.js";
 import type { ConcreteDownloadEngine } from "../workers/cli-runner.js";
 
@@ -33,6 +35,31 @@ function hasVisibleUserEntries(userRootAbs: string): boolean {
     const names = fs.readdirSync(userRootAbs);
     return names.some((name) => !name.startsWith(".privatedl"));
   } catch {
+    return true;
+  }
+}
+
+async function hasVisibleUserEntriesAsync(userRootAbs: string): Promise<boolean> {
+  try {
+    const names = await fsp.readdir(userRootAbs);
+    return names.some((name) => !name.startsWith(".privatedl"));
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return false;
+    return true;
+  }
+}
+
+async function pathExistsAsync(absPath: string): Promise<boolean> {
+  try {
+    await fsp.access(absPath);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    // Fail-safe on transient FS errors (e.g. EMFILE/EACCES) so archive entries are not wiped
     return true;
   }
 }
@@ -385,6 +412,71 @@ export class DownloadArchiveService {
         missingRelPaths.push(row.relPath);
       }
     }
+
+    if (missingRelPaths.length === 0) {
+      return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: false };
+    }
+
+    return this.handlePathsDeleted(userId, missingRelPaths);
+  }
+
+  /**
+   * Non-blocking variant of `reconcileWithDisk` for background worker runs,
+   * checking file existence asynchronously with bounded concurrency so large
+   * archives never stall the Node.js event loop.
+   */
+  static async reconcileWithDiskAsync(userId: string): Promise<{
+    prunedYtDlp: number;
+    prunedGalleryDl: number;
+    clearedAll: boolean;
+  }> {
+    const userRootAbs = getUserRootAbs(userId);
+
+    if (!(await hasVisibleUserEntriesAsync(userRootAbs))) {
+      const hadRows = db
+        .select({ id: downloadArchiveEntries.id })
+        .from(downloadArchiveEntries)
+        .where(eq(downloadArchiveEntries.userId, userId))
+        .get();
+      if (hadRows) {
+        db.delete(downloadArchiveEntries)
+          .where(eq(downloadArchiveEntries.userId, userId))
+          .run();
+      }
+      const [hasYtArchive, hasGdlArchive] = await Promise.all([
+        pathExistsAsync(path.join(userRootAbs, YTDLP_ARCHIVE_FILENAME)),
+        pathExistsAsync(path.join(userRootAbs, GALLERYDL_ARCHIVE_FILENAME)),
+      ]);
+      if (hasYtArchive || hasGdlArchive) {
+        clearAllArchiveFilesForUser(userRootAbs);
+        return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: true };
+      }
+      return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: false };
+    }
+
+    const rows = db
+      .select()
+      .from(downloadArchiveEntries)
+      .where(eq(downloadArchiveEntries.userId, userId))
+      .all();
+
+    if (rows.length === 0) {
+      return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: false };
+    }
+
+    const missingRelPaths: string[] = [];
+    await mapWithConcurrency(rows, 32, async (row) => {
+      const absPath = path.resolve(userRootAbs, ...row.relPath.split("/"));
+      const relCheck = path.relative(userRootAbs, absPath);
+      if (
+        !relCheck ||
+        relCheck.startsWith("..") ||
+        path.isAbsolute(relCheck) ||
+        !(await pathExistsAsync(absPath))
+      ) {
+        missingRelPaths.push(row.relPath);
+      }
+    });
 
     if (missingRelPaths.length === 0) {
       return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: false };

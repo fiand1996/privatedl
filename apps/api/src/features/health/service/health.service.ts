@@ -87,11 +87,13 @@ const QUEUE_ACTION_HANDLERS: Record<
               .get()
           : undefined;
 
-        // Clean up orphaned/cancelled/completed jobs instead of retrying ghosts
+        // Clean up orphaned/cancelled/completed jobs, or stale failed entries for already active/queued downloads
         if (
           !row ||
           row.status === DownloadStatus.CANCELLED ||
-          row.status === DownloadStatus.COMPLETED
+          row.status === DownloadStatus.COMPLETED ||
+          row.status === DownloadStatus.RUNNING ||
+          row.status === DownloadStatus.QUEUED
         ) {
           await job.remove().catch(() => {});
           continue;
@@ -191,7 +193,13 @@ async function inspectQueue(
   const [counts, paused, failedJobs] = await Promise.all([
     withTimeout(
       descriptor.queue
-        .getJobCounts("active", "waiting", "delayed", "failed")
+        .getJobCounts(
+          "active",
+          "waiting",
+          "paused" as never,
+          "delayed",
+          "failed",
+        )
         .catch(() => null),
       REDIS_CHECK_TIMEOUT_MS,
       null,
@@ -230,7 +238,7 @@ async function inspectQueue(
     paused,
     counts: {
       active: counts.active ?? 0,
-      waiting: counts.waiting ?? 0,
+      waiting: (counts.waiting ?? 0) + (counts.paused ?? 0),
       delayed: counts.delayed ?? 0,
       failed: counts.failed ?? 0,
     },
