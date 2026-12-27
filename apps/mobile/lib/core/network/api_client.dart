@@ -122,6 +122,11 @@ class PrivateDlApiClient {
         .toString();
   }
 
+  String? buildFileInlineUrl(String relativePath) {
+    if (_serverUrl == null || _serverUrl!.isEmpty) return null;
+    return buildFileDownloadUrl(relativePath, inline: true);
+  }
+
   String? buildFileThumbnailUrl(String relativePath, {int size = 160}) {
     if (_serverUrl == null || _serverUrl!.isEmpty) return null;
     final params = <String, String>{
@@ -573,6 +578,27 @@ class PrivateDlApiClient {
       );
       return BatchFileDeleteResult.fromJson(_unwrap<Map<String, dynamic>>(res));
     } on DioException catch (e) {
+      throw _mapDioError(e);
+    }
+  }
+
+  Future<String> fetchFileText(
+    String relativePath, {
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final res = await _dio.get<String>(
+        '$_apiBase/files/download',
+        queryParameters: {'path': relativePath, 'inline': '1'},
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 30),
+        ),
+      );
+      return res.data ?? '';
+    } on DioException catch (e) {
+      if (CancelToken.isCancel(e)) rethrow;
       throw _mapDioError(e);
     }
   }

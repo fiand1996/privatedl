@@ -12,6 +12,7 @@ import '../../core/models/sse_models.dart';
 import '../../core/network/sse_service.dart';
 import '../../core/providers.dart';
 import '../../core/theme/app_tokens.dart';
+import 'file_preview_screen.dart';
 
 enum _TransferMode { download, share }
 
@@ -115,6 +116,26 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
   }
 
   void openPath(String path) => _navigateTo(path);
+
+  Future<void> _openPreview(FileEntry entry) async {
+    final files = _data?.files ?? const <FileEntry>[];
+    if (files.isEmpty) return;
+    final idx = files.indexWhere((f) => f.path == entry.path);
+    if (idx < 0) return;
+
+    final deletedAny = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => FilePreviewScreen(
+          files: files,
+          initialIndex: idx,
+        ),
+      ),
+    );
+    if (deletedAny == true && mounted) {
+      _cache.clear();
+      _loadPath(_currentPath, silent: true);
+    }
+  }
 
   void _navigateTo(String nextPath) {
     final cached = _cache[_cacheKey(nextPath)];
@@ -1206,7 +1227,7 @@ class FileManagerScreenState extends ConsumerState<FileManagerScreen> {
                                     if (entry.isDirectory) {
                                       _navigateTo(entry.path);
                                     } else {
-                                      _downloadEntries([entry]);
+                                      _openPreview(entry);
                                     }
                                   },
                                 );
