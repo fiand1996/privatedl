@@ -126,6 +126,7 @@ export class DownloadController {
 
       let pending: DownloadLogEntry[] = [];
       let flushTimer: NodeJS.Timeout | null = null;
+      let closed = false;
 
       const flush = () => {
         flushTimer = null;
@@ -135,24 +136,52 @@ export class DownloadController {
         res.write(`event: log\ndata: ${JSON.stringify({ entries: batch })}\n\n`);
       };
 
-      const unsubscribe = downloadLogStore.subscribe(jobId, (entry) => {
-        pending.push(entry);
-        if (!flushTimer) {
-          flushTimer = setTimeout(flush, 150);
+      let unsubscribe = () => {};
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        unsubscribe();
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
         }
-      });
+        clearInterval(keepAliveTimer);
+      };
 
       const keepAliveTimer = setInterval(() => {
         if (!res.writableEnded) {
           res.write(": keepalive\n\n");
         }
       }, 25_000);
+      keepAliveTimer.unref();
 
-      req.on("close", () => {
-        unsubscribe();
-        if (flushTimer) clearTimeout(flushTimer);
-        clearInterval(keepAliveTimer);
-      });
+      unsubscribe = downloadLogStore.subscribe(
+        jobId,
+        (entry) => {
+          if (closed) return;
+          pending.push(entry);
+          if (!flushTimer) {
+            flushTimer = setTimeout(flush, 150);
+          }
+        },
+        (finalStatus) => {
+          if (closed) return;
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          flush();
+          cleanup();
+          if (!res.writableEnded) {
+            res.write(
+              `event: end\ndata: ${JSON.stringify({ status: finalStatus })}\n\n`,
+            );
+            res.end();
+          }
+        },
+      );
+
+      req.on("close", cleanup);
     } catch (err) {
       next(err);
     }

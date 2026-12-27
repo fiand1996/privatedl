@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import { UnrecoverableError, Worker, type Job } from "bullmq";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import type { Redis } from "ioredis";
 import {
   DownloadEngine,
@@ -18,6 +18,7 @@ import {
 } from "../../../common/queue/index.js";
 import { sseManager } from "../../../common/sse/sse-manager.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
+import { withTimeout } from "../../../common/utils/async.utils.js";
 import { FilesService } from "../../files/service/files.service.js";
 import { SiteProfileService } from "../../site-profiles/service/site-profile.service.js";
 import { ProxyService } from "../../proxies/service/proxy.service.js";
@@ -27,6 +28,7 @@ import { DownloadArchiveService } from "../service/download-archive.service.js";
 import {
   chooseEngineOrder,
   isProxyFailureError,
+  killChildProcessTree,
   runNativeDownloaderCli,
   type CliProgressUpdate,
   type CliRunResult,
@@ -38,6 +40,20 @@ const log = createScopedLogger("DownloadWorker");
 
 const PROGRESS_THROTTLE_MS = 500;
 const KILL_GRACE_PERIOD_MS = 5000;
+const SHUTDOWN_REQUEUE_TIMEOUT_MS = 3000;
+const PRE_SPAWN_CANCEL_TTL_MS = 5 * 60 * 1000;
+const MAX_PRE_SPAWN_CANCEL_ENTRIES = 1000;
+const QUEUE_SCAN_BATCH_SIZE = 500;
+const QUEUE_SCAN_MAX_PER_STATE = 20_000;
+
+type BullMqJobState =
+  | "waiting"
+  | "paused"
+  | "delayed"
+  | "prioritized"
+  | "failed"
+  | "completed"
+  | "active";
 
 export interface DownloadQueueJobData {
   jobId: string;
@@ -48,6 +64,7 @@ export interface DownloadQueueJobData {
 }
 
 interface ActiveExecution {
+  userId: string;
   child: ChildProcess | null;
   cancelled: boolean;
   interruptedByShutdown: boolean;
@@ -58,9 +75,57 @@ interface ActiveExecution {
 let activeWorker: Worker<DownloadQueueJobData> | null = null;
 let workerRedisConnection: Redis | null = null;
 let workerShuttingDown = false;
+let reconcileInFlight: Promise<{
+  removedOrphans: number;
+  requeuedJobs: number;
+}> | null = null;
 
 const activeExecutions = new Map<string, ActiveExecution>();
-const preSpawnCancelledJobIds = new Set<string>();
+const preSpawnCancelledJobIds = new Map<string, number>();
+const reconcilingArchiveUsers = new Set<string>();
+const shutdownRequeuedJobIds = new Set<string>();
+
+function prunePreSpawnCancelledJobIds(now = Date.now()): void {
+  for (const [id, expiresAt] of preSpawnCancelledJobIds.entries()) {
+    if (expiresAt <= now) {
+      preSpawnCancelledJobIds.delete(id);
+    }
+  }
+  while (preSpawnCancelledJobIds.size > MAX_PRE_SPAWN_CANCEL_ENTRIES) {
+    const oldestKey = preSpawnCancelledJobIds.keys().next().value;
+    if (oldestKey === undefined) break;
+    preSpawnCancelledJobIds.delete(oldestKey);
+  }
+}
+
+function markPreSpawnCancelled(jobId: string): void {
+  const now = Date.now();
+  prunePreSpawnCancelledJobIds(now);
+  preSpawnCancelledJobIds.delete(jobId);
+  preSpawnCancelledJobIds.set(jobId, now + PRE_SPAWN_CANCEL_TTL_MS);
+}
+
+function isPreSpawnCancelled(jobId: string): boolean {
+  const expiresAt = preSpawnCancelledJobIds.get(jobId);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= Date.now()) {
+    preSpawnCancelledJobIds.delete(jobId);
+    return false;
+  }
+  return true;
+}
+
+function hasOtherActiveExecutionForUser(
+  userId: string,
+  excludeJobId: string,
+): boolean {
+  for (const [id, exec] of activeExecutions.entries()) {
+    if (id !== excludeJobId && exec.userId === userId) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function setDownloadWorkerConcurrency(concurrency: number): void {
   if (activeWorker) {
@@ -72,20 +137,22 @@ export function clearCancelledDownloadFlag(jobId: string): void {
   preSpawnCancelledJobIds.delete(jobId);
 }
 
+export function resetWorkerShutdownState(): void {
+  workerShuttingDown = false;
+  shutdownRequeuedJobIds.clear();
+}
+
+export function getPreSpawnCancelledCount(): number {
+  prunePreSpawnCancelledJobIds();
+  return preSpawnCancelledJobIds.size;
+}
+
 function terminateChildProcess(child: ChildProcess): void {
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    // process may have already exited
-  }
+  killChildProcessTree(child, "SIGTERM");
 
   const killTimer = setTimeout(() => {
     if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killChildProcessTree(child, "SIGKILL");
     }
   }, KILL_GRACE_PERIOD_MS);
   killTimer.unref();
@@ -98,7 +165,7 @@ function terminateChildProcess(child: ChildProcess): void {
 export function cancelActiveDownload(jobId: string): boolean {
   const execution = activeExecutions.get(jobId);
   if (!execution) {
-    preSpawnCancelledJobIds.add(jobId);
+    markPreSpawnCancelled(jobId);
     return false;
   }
 
@@ -127,6 +194,30 @@ export function interruptActiveDownloadsForShutdown(): number {
 }
 
 /**
+ * Paginates BullMQ job queries per state so large queues (>500 entries) are never truncated.
+ */
+async function listAllQueueJobs(
+  states: BullMqJobState[],
+): Promise<Job<DownloadQueueJobData>[]> {
+  const all: Job<DownloadQueueJobData>[] = [];
+  for (const state of states) {
+    let start = 0;
+    while (start < QUEUE_SCAN_MAX_PER_STATE) {
+      const batch = await downloadQueue.getJobs(
+        [state as never],
+        start,
+        start + QUEUE_SCAN_BATCH_SIZE - 1,
+      );
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      all.push(...(batch as Job<DownloadQueueJobData>[]));
+      if (batch.length < QUEUE_SCAN_BATCH_SIZE) break;
+      start += QUEUE_SCAN_BATCH_SIZE;
+    }
+  }
+  return all;
+}
+
+/**
  * Removes all non-active BullMQ jobs belonging to a given download jobId
  * (including retried jobs whose BullMQ ID carries a `:retry:` suffix).
  */
@@ -142,11 +233,14 @@ export async function removeBullMqJobsForDownload(jobId: string): Promise<number
       }
     }
 
-    const candidates = await downloadQueue.getJobs(
-      ["waiting", "delayed", "prioritized", "failed", "completed"],
-      0,
-      500,
-    );
+    const candidates = await listAllQueueJobs([
+      "waiting",
+      "paused",
+      "delayed",
+      "prioritized",
+      "failed",
+      "completed",
+    ]);
     for (const qJob of candidates) {
       if (qJob.data?.jobId === jobId || String(qJob.id) === jobId) {
         await qJob.remove().catch(() => {});
@@ -198,7 +292,7 @@ export async function processDownloadJob(
     .get();
 
   if (
-    preSpawnCancelledJobIds.has(jobId) ||
+    isPreSpawnCancelled(jobId) ||
     !existingJob ||
     existingJob.status === DownloadStatus.CANCELLED ||
     existingJob.status === DownloadStatus.COMPLETED
@@ -209,6 +303,8 @@ export async function processDownloadJob(
   }
 
   if (workerShuttingDown) {
+    // Re-enqueue back into Redis instead of returning silently (which would mark the BullMQ job COMPLETED)
+    await requeueJobForShutdownResume(job.data, maxAttempts);
     return;
   }
 
@@ -218,6 +314,7 @@ export async function processDownloadJob(
   });
 
   const execution: ActiveExecution = {
+    userId,
     child: null,
     cancelled: false,
     interruptedByShutdown: false,
@@ -238,13 +335,21 @@ export async function processDownloadJob(
     );
     fs.mkdirSync(resolvedTarget.absPath, { recursive: true });
 
-    try {
-      DownloadArchiveService.reconcileWithDisk(userId);
-    } catch (err: unknown) {
-      log.warn(
-        { jobId, userId, err: err instanceof Error ? err.message : String(err) },
-        "Failed to reconcile download archive with disk",
-      );
+    if (
+      !hasOtherActiveExecutionForUser(userId, jobId) &&
+      !reconcilingArchiveUsers.has(userId)
+    ) {
+      reconcilingArchiveUsers.add(userId);
+      try {
+        await DownloadArchiveService.reconcileWithDiskAsync(userId);
+      } catch (err: unknown) {
+        log.warn(
+          { jobId, userId, err: err instanceof Error ? err.message : String(err) },
+          "Failed to reconcile download archive with disk",
+        );
+      } finally {
+        reconcilingArchiveUsers.delete(userId);
+      }
     }
 
     const proxyPolicy = siteResolution.options.proxyPolicy;
@@ -269,6 +374,18 @@ export async function processDownloadJob(
         ? siteResolution.defaultEngine
         : engine;
     const enginesToTry = chooseEngineOrder(effectiveRequestedEngine, url);
+
+    if (execution.interruptedByShutdown || workerShuttingDown) {
+      await handleShutdownInterrupt(job.data, enginesToTry[0]!, maxAttempts);
+      return;
+    }
+
+    if (execution.cancelled || isJobCancelledInDb(jobId)) {
+      downloadLogStore.append(jobId, "system", "Download cancelled by user");
+      downloadLogStore.markCompleted(jobId, DownloadStatus.CANCELLED);
+      return;
+    }
+
     log.info(
       {
         jobId,
@@ -283,14 +400,29 @@ export async function processDownloadJob(
       "Starting native CLI download job",
     );
 
-    db.update(downloadJobs)
+    const startedUpdate = db
+      .update(downloadJobs)
       .set({
         status: DownloadStatus.RUNNING,
         errorMessage: null,
         updatedAt: new Date(),
       })
-      .where(eq(downloadJobs.id, jobId))
+      .where(
+        and(
+          eq(downloadJobs.id, jobId),
+          ne(downloadJobs.status, DownloadStatus.CANCELLED),
+          ne(downloadJobs.status, DownloadStatus.COMPLETED),
+        ),
+      )
       .run();
+
+    if (startedUpdate.changes === 0) {
+      log.info(
+        { jobId, userId },
+        "Skipping download job because it became cancelled, completed, or deleted before start",
+      );
+      return;
+    }
 
     sseManager.sendToUser(userId, SseEventType.DOWNLOAD_PROGRESS, {
       jobId,
@@ -303,19 +435,25 @@ export async function processDownloadJob(
     let primaryResult: CliRunResult | null = null;
     let chosenErrorResult: CliRunResult | null = null;
     let lastAttemptedEngine: ConcreteDownloadEngine = enginesToTry[0]!;
+    const latestProgress: CliProgressUpdate = {};
 
     for (let i = 0; i < enginesToTry.length; i++) {
       const currentEngine = enginesToTry[i]!;
       lastAttemptedEngine = currentEngine;
 
       if (execution.interruptedByShutdown || workerShuttingDown) {
-        handleShutdownInterrupt(jobId, userId, currentEngine);
+        await handleShutdownInterrupt(
+          job.data,
+          currentEngine,
+          maxAttempts,
+          latestProgress,
+        );
         return;
       }
 
       if (execution.cancelled || isJobCancelledInDb(jobId)) {
         downloadLogStore.append(jobId, "system", "Download cancelled by user");
-        downloadLogStore.markCompleted(jobId);
+        downloadLogStore.markCompleted(jobId, DownloadStatus.CANCELLED);
         return;
       }
 
@@ -331,6 +469,22 @@ export async function processDownloadJob(
       );
 
       const persistProgress = (update: CliProgressUpdate, force = false): void => {
+        if (update.progressPercent !== undefined) {
+          latestProgress.progressPercent = update.progressPercent;
+        }
+        if (update.downloadedItems !== undefined) {
+          latestProgress.downloadedItems = update.downloadedItems;
+        }
+        if (update.totalItems !== undefined) {
+          latestProgress.totalItems = update.totalItems;
+        }
+        if (update.title !== undefined) {
+          latestProgress.title = update.title;
+        }
+        if (update.outputPath !== undefined) {
+          latestProgress.outputPath = update.outputPath;
+        }
+
         if (execution.cancelled || execution.interruptedByShutdown) return;
         const now = Date.now();
         if (!force && now - lastProgressEmitAt < PROGRESS_THROTTLE_MS) {
@@ -435,14 +589,38 @@ export async function processDownloadJob(
 
       execution.child = null;
 
+      if (result.progressPercent !== null) {
+        latestProgress.progressPercent = result.progressPercent;
+      }
+      if (result.downloadedItems > 0 || latestProgress.downloadedItems !== undefined) {
+        latestProgress.downloadedItems = Math.max(
+          result.downloadedItems,
+          latestProgress.downloadedItems ?? 0,
+        );
+      }
+      if (result.totalItems !== null) {
+        latestProgress.totalItems = result.totalItems;
+      }
+      if (result.title !== null) {
+        latestProgress.title = result.title;
+      }
+      if (result.outputPath !== null) {
+        latestProgress.outputPath = result.outputPath;
+      }
+
       if (execution.interruptedByShutdown || workerShuttingDown) {
-        handleShutdownInterrupt(jobId, userId, currentEngine);
+        await handleShutdownInterrupt(
+          job.data,
+          currentEngine,
+          maxAttempts,
+          latestProgress,
+        );
         return;
       }
 
       if (execution.cancelled || isJobCancelledInDb(jobId)) {
         downloadLogStore.append(jobId, "system", "Download cancelled by user");
-        downloadLogStore.markCompleted(jobId);
+        downloadLogStore.markCompleted(jobId, DownloadStatus.CANCELLED);
         log.info({ jobId, userId, engine: currentEngine }, "Download job cancelled");
         return;
       }
@@ -459,7 +637,7 @@ export async function processDownloadJob(
             result.downloadedItems === 1 ? "" : "s"
           })`,
         );
-        downloadLogStore.markCompleted(jobId);
+        downloadLogStore.markCompleted(jobId, DownloadStatus.COMPLETED);
 
         const completedAt = new Date();
         db.update(downloadJobs)
@@ -548,12 +726,15 @@ export async function processDownloadJob(
     const isPermanent = finalErrorResult?.isPermanentError ?? false;
     const shouldMarkFailed = isFinalAttempt || isPermanent;
 
+    const progressPatch = buildProgressPatch(latestProgress);
+
     if (shouldMarkFailed) {
       downloadLogStore.append(jobId, "system", `Failed: ${errorMessage}`);
-      downloadLogStore.markCompleted(jobId);
+      downloadLogStore.markCompleted(jobId, DownloadStatus.FAILED);
 
       db.update(downloadJobs)
         .set({
+          ...progressPatch,
           engine: lastAttemptedEngine,
           status: DownloadStatus.FAILED,
           errorMessage,
@@ -579,6 +760,7 @@ export async function processDownloadJob(
 
       db.update(downloadJobs)
         .set({
+          ...progressPatch,
           engine: lastAttemptedEngine,
           status: DownloadStatus.QUEUED,
           updatedAt: new Date(),
@@ -619,29 +801,110 @@ export async function processDownloadJob(
   }
 }
 
-function handleShutdownInterrupt(
-  jobId: string,
-  userId: string,
+function buildProgressPatch(
+  progress?: CliProgressUpdate,
+): Partial<typeof downloadJobs.$inferInsert> {
+  if (!progress) return {};
+  const patch: Partial<typeof downloadJobs.$inferInsert> = {};
+  if (progress.progressPercent !== undefined) {
+    patch.progressPercent = progress.progressPercent;
+  }
+  if (progress.downloadedItems !== undefined) {
+    patch.downloadedItems = progress.downloadedItems;
+  }
+  if (progress.totalItems !== undefined) {
+    patch.totalItems = progress.totalItems;
+  }
+  if (progress.title !== undefined) {
+    patch.title = progress.title;
+  }
+  if (progress.outputPath !== undefined) {
+    patch.outputPath = progress.outputPath;
+  }
+  return patch;
+}
+
+async function requeueJobForShutdownResume(
+  data: DownloadQueueJobData,
+  attempts: number,
+): Promise<boolean> {
+  if (shutdownRequeuedJobIds.has(data.jobId)) {
+    return true;
+  }
+  shutdownRequeuedJobIds.add(data.jobId);
+  try {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const ok = await withTimeout(
+      downloadQueue
+        .add(`download:${data.engine}`, data, {
+          jobId: `${data.jobId}:resume:${suffix}`,
+          attempts,
+        })
+        .then(() => true)
+        .catch((err: unknown) => {
+          log.warn(
+            {
+              jobId: data.jobId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            "Failed to re-enqueue download job for shutdown resume",
+          );
+          return false;
+        }),
+      SHUTDOWN_REQUEUE_TIMEOUT_MS,
+      false,
+    );
+    if (!ok) {
+      shutdownRequeuedJobIds.delete(data.jobId);
+    }
+    return ok;
+  } catch {
+    shutdownRequeuedJobIds.delete(data.jobId);
+    return false;
+  }
+}
+
+async function handleShutdownInterrupt(
+  data: DownloadQueueJobData,
   engine: ConcreteDownloadEngine,
-): void {
+  maxAttempts: number,
+  progress?: CliProgressUpdate,
+): Promise<void> {
+  const { jobId, userId } = data;
   downloadLogStore.append(
     jobId,
     "system",
-    "Download paused due to server shutdown (will resume automatically on restart)",
+    "Download paused due to server shutdown (re-queued for automatic resume)",
   );
+
+  const patch: Partial<typeof downloadJobs.$inferInsert> = {
+    ...buildProgressPatch(progress),
+    engine,
+    status: DownloadStatus.QUEUED,
+    updatedAt: new Date(),
+  };
+
   db.update(downloadJobs)
-    .set({
-      engine,
-      status: DownloadStatus.QUEUED,
-      updatedAt: new Date(),
-    })
-    .where(eq(downloadJobs.id, jobId))
+    .set(patch)
+    .where(
+      and(
+        eq(downloadJobs.id, jobId),
+        ne(downloadJobs.status, DownloadStatus.CANCELLED),
+        ne(downloadJobs.status, DownloadStatus.COMPLETED),
+      ),
+    )
     .run();
-  log.info({ jobId, userId, engine }, "Paused download job for graceful shutdown");
+
+  const requeued = await requeueJobForShutdownResume(data, maxAttempts);
+  log.info(
+    { jobId, userId, engine, requeued, downloadedItems: progress?.downloadedItems },
+    "Paused download job for graceful shutdown",
+  );
 }
 
 export function startDownloadWorker(concurrency = 2): Worker<DownloadQueueJobData> {
   workerShuttingDown = false;
+  shutdownRequeuedJobIds.clear();
   workerRedisConnection = createRedisConnection("download-worker");
 
   const worker = new Worker<DownloadQueueJobData>(
@@ -653,16 +916,36 @@ export function startDownloadWorker(concurrency = 2): Worker<DownloadQueueJobDat
       concurrency: Math.max(1, Math.min(16, Math.floor(concurrency))),
       lockDuration: 60_000,
       stalledInterval: 30_000,
-      maxStalledCount: 2,
+      maxStalledCount: 5,
     },
   );
+
+  worker.on("ready", () => {
+    if (!workerShuttingDown) {
+      void reconcileDownloadJobsOnStartup();
+    }
+  });
 
   worker.on("error", (err) => {
     log.error({ err: err.message }, "Download BullMQ worker error");
   });
 
-  worker.on("stalled", (jobId) => {
-    log.warn({ jobId }, "Download BullMQ job stalled and will be recovered");
+  worker.on("stalled", (bullMqJobId) => {
+    log.warn(
+      { jobId: bullMqJobId },
+      "Download BullMQ job stalled and will be recovered",
+    );
+    const downloadId = String(bullMqJobId).split(":")[0];
+    if (!downloadId || activeExecutions.has(downloadId)) return;
+    db.update(downloadJobs)
+      .set({ status: DownloadStatus.QUEUED, updatedAt: new Date() })
+      .where(
+        and(
+          eq(downloadJobs.id, downloadId),
+          eq(downloadJobs.status, DownloadStatus.RUNNING),
+        ),
+      )
+      .run();
   });
 
   worker.on("failed", (job, err) => {
@@ -681,7 +964,7 @@ export function startDownloadWorker(concurrency = 2): Worker<DownloadQueueJobDat
       job.attemptsMade >= maxAttempts ||
       /stalled/i.test(err.message);
 
-    if (!isFinalFailure) return;
+    if (!isFinalFailure || activeExecutions.has(jobId)) return;
 
     const row = db
       .select({
@@ -709,7 +992,7 @@ export function startDownloadWorker(concurrency = 2): Worker<DownloadQueueJobDat
         .run();
 
       downloadLogStore.append(jobId, "system", `Failed: ${errorMessage}`);
-      downloadLogStore.markCompleted(jobId);
+      downloadLogStore.markCompleted(jobId, DownloadStatus.FAILED);
 
       sseManager.sendToUser(row.userId, SseEventType.DOWNLOAD_FAILED, {
         jobId,
@@ -726,34 +1009,70 @@ export function startDownloadWorker(concurrency = 2): Worker<DownloadQueueJobDat
 }
 
 export async function closeDownloadWorker(): Promise<void> {
+  workerShuttingDown = true;
+  // Pause local worker first so it stops pulling new jobs (including :resume: jobs) before active jobs are interrupted
+  if (activeWorker) {
+    await withTimeout(
+      activeWorker.pause(true).catch(() => {}),
+      2000,
+      undefined,
+    );
+  }
   interruptActiveDownloadsForShutdown();
   if (activeWorker) {
-    try {
-      await activeWorker.close();
-    } catch {
-      // ignore close errors during shutdown
+    const closedCleanly = await withTimeout(
+      activeWorker
+        .close()
+        .then(() => true)
+        .catch(() => false),
+      8000,
+      false,
+    );
+    if (!closedCleanly) {
+      await withTimeout(
+        activeWorker.close(true).catch(() => {}),
+        2000,
+        undefined,
+      );
     }
     activeWorker = null;
   }
   if (workerRedisConnection) {
-    try {
-      await workerRedisConnection.quit();
-    } catch {
-      // ignore quit errors
-    }
+    await withTimeout(
+      workerRedisConnection.quit().catch(() => {}),
+      2000,
+      undefined,
+    );
     workerRedisConnection = null;
   }
 }
 
 /**
- * Reconciles SQLite download_jobs with BullMQ on startup:
- * 1. Removes orphaned waiting/delayed/paused BullMQ jobs whose DB rows were deleted, cancelled, or completed.
+ * Reconciles SQLite download_jobs with BullMQ on startup (and when Redis reconnects):
+ * 1. Removes orphaned waiting/delayed/prioritized BullMQ jobs whose DB rows were deleted, cancelled, or completed.
  * 2. Recovers DB rows left stuck in RUNNING/QUEUED after a pod restart or Redis flush.
  */
-export async function reconcileDownloadJobsOnStartup(): Promise<{
+export function reconcileDownloadJobsOnStartup(): Promise<{
   removedOrphans: number;
   requeuedJobs: number;
 }> {
+  if (reconcileInFlight) {
+    return reconcileInFlight;
+  }
+
+  reconcileInFlight = runDownloadJobsReconciliation().finally(() => {
+    reconcileInFlight = null;
+  });
+  return reconcileInFlight;
+}
+
+async function runDownloadJobsReconciliation(): Promise<{
+  removedOrphans: number;
+  requeuedJobs: number;
+}> {
+  if (workerShuttingDown) {
+    return { removedOrphans: 0, requeuedJobs: 0 };
+  }
   let removedOrphans = 0;
   let requeuedJobs = 0;
 
@@ -761,8 +1080,8 @@ export async function reconcileDownloadJobsOnStartup(): Promise<{
     await downloadQueue.waitUntilReady();
 
     const [queuedJobs, activeJobs] = await Promise.all([
-      downloadQueue.getJobs(["waiting", "delayed", "prioritized"], 0, 500),
-      downloadQueue.getJobs(["active"], 0, 100),
+      listAllQueueJobs(["waiting", "paused", "delayed", "prioritized"]),
+      listAllQueueJobs(["active"]),
     ]);
 
     const liveQueueDownloadIds = new Set<string>();

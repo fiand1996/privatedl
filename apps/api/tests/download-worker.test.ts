@@ -68,9 +68,16 @@ const {
 const { proxies } = await import(
   "../src/features/proxies/schema/proxy.schema.js"
 );
-const { cancelActiveDownload, processDownloadJob } = await import(
-  "../src/features/downloads/workers/download.worker.js"
-);
+const {
+  cancelActiveDownload,
+  clearCancelledDownloadFlag,
+  getPreSpawnCancelledCount,
+  interruptActiveDownloadsForShutdown,
+  processDownloadJob,
+  reconcileDownloadJobsOnStartup,
+  removeBullMqJobsForDownload,
+  resetWorkerShutdownState,
+} = await import("../src/features/downloads/workers/download.worker.js");
 const { DownloadService } = await import(
   "../src/features/downloads/service/download.service.js"
 );
@@ -1418,6 +1425,527 @@ test("buildCliArgs configures gallery-dl native Ugoira MP4 conversion with singl
   assert.ok(printIdx > ugoiraIdx, "--Print after hook should follow --ugoira");
   assert.equal(
     args[printIdx + 1],
-    `after:${ARCHIVE_MARKER_PREFIX}{_archive_key}`,
+    `after:${ARCHIVE_MARKER_PREFIX}{_archive_key}\t{_path}`,
   );
+});
+
+test("graceful shutdown interrupt flushes throttled progress, resets DB to QUEUED, and re-enqueues a :resume: job", async (t) => {
+  const userRoot = FilesService.ensureUserRootDir(testUserId);
+  const albumDir = path.join(userRoot, "ShutdownAlbum");
+  fs.mkdirSync(albumDir, { recursive: true });
+  const file1 = path.join(albumDir, "01.jpg");
+  const file2 = path.join(albumDir, "02.jpg");
+  fs.writeFileSync(file1, "img1");
+  fs.writeFileSync(file2, "img2");
+
+  const slowGdl = createMockBinary(
+    "gallery-dl-shutdown-test",
+    `
+      process.stdout.write(${JSON.stringify(file1)} + "\\n");
+      process.stdout.write(${JSON.stringify(file2)} + "\\n");
+      process.on("SIGTERM", () => {
+        setTimeout(() => process.exit(143), 20);
+      });
+      setInterval(() => {}, 1000);
+    `,
+  );
+
+  const prevGdl = CONFIG.GALLERYDL_BIN;
+  CONFIG.GALLERYDL_BIN = slowGdl;
+
+  const addedJobs: Array<{ name: string; data: Record<string, unknown>; opts: Record<string, unknown> }> = [];
+  t.mock.method(
+    downloadQueue,
+    "add",
+    async (
+      name: string,
+      data: Record<string, unknown>,
+      opts: Record<string, unknown> = {},
+    ) => {
+      addedJobs.push({ name, data, opts });
+      return { id: opts.jobId } as never;
+    },
+  );
+
+  const jobId = insertJob(
+    "https://pixiv.net/artworks/777777",
+    DownloadEngine.GALLERYDL,
+  );
+  const preSpawnJobId = insertJob(
+    "https://pixiv.net/artworks/888888",
+    DownloadEngine.GALLERYDL,
+  );
+
+  try {
+    const runningPromise = processDownloadJob({
+      data: {
+        jobId,
+        userId: testUserId,
+        url: "https://pixiv.net/artworks/777777",
+        engine: DownloadEngine.GALLERYDL,
+        targetSubPath: "",
+      },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    });
+
+    // Wait briefly for child process to emit both files (well inside the 500ms progress throttle)
+    await new Promise((r) => setTimeout(r, 120));
+    const interrupted = interruptActiveDownloadsForShutdown();
+    assert.equal(interrupted, 1);
+
+    await runningPromise;
+
+    const row = db
+      .select()
+      .from(downloadJobs)
+      .where(eq(downloadJobs.id, jobId))
+      .get()!;
+    assert.equal(row.status, DownloadStatus.QUEUED);
+    assert.equal(row.downloadedItems, 2);
+    assert.equal(row.outputPath, "ShutdownAlbum/02.jpg");
+    assert.equal(row.errorMessage, null);
+
+    assert.equal(addedJobs.length, 1);
+    assert.equal(addedJobs[0].data.jobId, jobId);
+    assert.match(String(addedJobs[0].opts.jobId), new RegExp(`^${jobId}:resume:`));
+    assert.equal(addedJobs[0].opts.attempts, 3);
+
+    // A job dispatched right while workerShuttingDown is true must also re-enqueue instead of silently completing
+    await processDownloadJob({
+      data: {
+        jobId: preSpawnJobId,
+        userId: testUserId,
+        url: "https://pixiv.net/artworks/888888",
+        engine: DownloadEngine.GALLERYDL,
+        targetSubPath: "",
+      },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    });
+
+    assert.equal(addedJobs.length, 2);
+    assert.equal(addedJobs[1].data.jobId, preSpawnJobId);
+    assert.match(
+      String(addedJobs[1].opts.jobId),
+      new RegExp(`^${preSpawnJobId}:resume:`),
+    );
+  } finally {
+    resetWorkerShutdownState();
+    CONFIG.GALLERYDL_BIN = prevGdl;
+  }
+});
+
+test("removeBullMqJobsForDownload paginates beyond 500 queued jobs without truncating", async (t) => {
+  const targetJobId = crypto.randomUUID();
+  let removedTarget = false;
+
+  t.mock.method(downloadQueue, "getJob", async () => undefined);
+  t.mock.method(
+    downloadQueue,
+    "getJobs",
+    async (types: string[], start = 0, end = 499) => {
+      const state = types[0];
+      if (state !== "waiting") return [];
+      if (start === 0 && end === 499) {
+        return Array.from({ length: 500 }, (_, i) => ({
+          id: `other-${i}`,
+          data: { jobId: `other-${i}` },
+          remove: async () => {},
+        })) as never;
+      }
+      if (start === 500) {
+        return [
+          {
+            id: `${targetJobId}:retry:123`,
+            data: { jobId: targetJobId },
+            remove: async () => {
+              removedTarget = true;
+            },
+          },
+        ] as never;
+      }
+      return [];
+    },
+  );
+
+  const removed = await removeBullMqJobsForDownload(targetJobId);
+  assert.equal(removed, 1);
+  assert.equal(removedTarget, true);
+});
+
+test("DownloadArchiveService.reconcileWithDiskAsync prunes externally deleted files asynchronously", async () => {
+  const asyncUserId = crypto.randomUUID();
+  const now = new Date();
+  db.insert(users)
+    .values({
+      id: asyncUserId,
+      username: `async_arch_${asyncUserId.slice(0, 6)}`,
+      passwordHash: "hash",
+      role: UserRole.USER,
+      status: UserStatus.ACTIVE,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run();
+
+  try {
+    const userRoot = FilesService.ensureUserRootDir(asyncUserId);
+    const keptFile = path.join(userRoot, "kept.mp4");
+    const removedFile = path.join(userRoot, "removed.mp4");
+    fs.writeFileSync(keptFile, "ok");
+    fs.writeFileSync(removedFile, "bye");
+
+    const ytArchivePath = path.join(userRoot, YTDLP_ARCHIVE_FILENAME);
+    fs.writeFileSync(ytArchivePath, "youtube keep1\nyoutube gone1\n", "utf8");
+
+    DownloadArchiveService.recordEntry(
+      asyncUserId,
+      DownloadEngine.YTDLP,
+      "youtube keep1",
+      "kept.mp4",
+    );
+    DownloadArchiveService.recordEntry(
+      asyncUserId,
+      DownloadEngine.YTDLP,
+      "youtube gone1",
+      "removed.mp4",
+    );
+
+    fs.rmSync(removedFile, { force: true });
+    const res = await DownloadArchiveService.reconcileWithDiskAsync(asyncUserId);
+    assert.equal(res.prunedYtDlp, 1);
+    assert.equal(res.clearedAll, false);
+
+    const remaining = fs
+      .readFileSync(ytArchivePath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(remaining, ["youtube keep1"]);
+  } finally {
+    db.delete(users).where(eq(users.id, asyncUserId)).run();
+  }
+});
+
+test("preSpawnCancelledJobIds stays bounded and does not grow without limit", () => {
+  const ids: string[] = [];
+  for (let i = 0; i < 1050; i++) {
+    const id = `synthetic-cancel-${i}`;
+    ids.push(id);
+    cancelActiveDownload(id);
+  }
+  assert.ok(
+    getPreSpawnCancelledCount() <= 1000,
+    "preSpawnCancelledJobIds should be capped at 1000 entries",
+  );
+  for (const id of ids) {
+    clearCancelledDownloadFlag(id);
+  }
+});
+
+test("gallery-dl --Print after:{_archive_key}\\t{_path} records post-processed Ugoira .mp4 path instead of deleted .zip", async () => {
+  const ugoiraUserId = crypto.randomUUID();
+  const now = new Date();
+  db.insert(users)
+    .values({
+      id: ugoiraUserId,
+      username: `ugoira_${ugoiraUserId.slice(0, 6)}`,
+      passwordHash: "hash",
+      role: UserRole.USER,
+      status: UserStatus.ACTIVE,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run();
+
+  try {
+    const userRoot = FilesService.ensureUserRootDir(ugoiraUserId);
+    const pixivDir = path.join(userRoot, "Pixiv");
+    fs.mkdirSync(pixivDir, { recursive: true });
+    const zipPath = path.join(pixivDir, "12345_p0.zip");
+    const mp4Path = path.join(pixivDir, "12345_p0.mp4");
+    const gdlArchivePath = path.join(userRoot, GALLERYDL_ARCHIVE_FILENAME);
+
+    const mockGdlUgoira = createMockBinary(
+      "gallery-dl-ugoira-postpath",
+      `
+        const fs = require("fs");
+        fs.writeFileSync(${JSON.stringify(zipPath)}, "zip");
+        process.stdout.write(${JSON.stringify(zipPath)} + "\\n");
+        // Simulate ugoira postprocessor converting .zip -> .mp4 and deleting .zip
+        fs.rmSync(${JSON.stringify(zipPath)}, { force: true });
+        fs.writeFileSync(${JSON.stringify(mp4Path)}, "mp4");
+        process.stdout.write(${JSON.stringify(ARCHIVE_MARKER_PREFIX)} + "pixiv_12345_p0\\t" + ${JSON.stringify(mp4Path)} + "\\n");
+        process.exit(0);
+      `,
+    );
+
+    const gdlDb = new Database(gdlArchivePath);
+    gdlDb.exec("CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY)");
+    gdlDb.prepare("INSERT OR IGNORE INTO archive (entry) VALUES (?)").run("pixiv_12345_p0");
+    gdlDb.close();
+
+    const recorded: Array<{ archiveKey: string; relPath: string }> = [];
+    const res = await runNativeDownloaderCli({
+      engine: DownloadEngine.GALLERYDL,
+      bin: mockGdlUgoira,
+      url: "https://www.pixiv.net/en/artworks/12345",
+      userRootAbs: userRoot,
+      outputDirAbs: pixivDir,
+      onArchiveEntry: (entry) => {
+        recorded.push({ archiveKey: entry.archiveKey, relPath: entry.relPath });
+        DownloadArchiveService.recordEntry(
+          ugoiraUserId,
+          entry.engine,
+          entry.archiveKey,
+          entry.relPath,
+        );
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.outputPath, "Pixiv/12345_p0.mp4");
+    assert.deepEqual(recorded, [
+      { archiveKey: "pixiv_12345_p0", relPath: "Pixiv/12345_p0.mp4" },
+    ]);
+
+    // Subsequent reconcileWithDiskAsync must keep the Ugoira key because .mp4 exists on disk
+    const reconciled = await DownloadArchiveService.reconcileWithDiskAsync(ugoiraUserId);
+    assert.equal(reconciled.prunedGalleryDl, 0);
+    const checkDb = new Database(gdlArchivePath, { readonly: true });
+    const rows = checkDb.prepare("SELECT entry FROM archive").all() as Array<{ entry: string }>;
+    checkDb.close();
+    assert.deepEqual(rows.map((r) => r.entry), ["pixiv_12345_p0"]);
+  } finally {
+    db.delete(users).where(eq(users.id, ugoiraUserId)).run();
+  }
+});
+
+test("cancelling a job during async reconcileWithDiskAsync never resurrects DB status to RUNNING", async (t) => {
+  const spawnMarker = path.join(tempRoot, `spawn-marker-${crypto.randomUUID()}`);
+  const spyBin = createMockBinary(
+    "yt-dlp-should-not-spawn",
+    `
+      const fs = require("fs");
+      fs.writeFileSync(${JSON.stringify(spawnMarker)}, "spawned");
+      process.exit(0);
+    `,
+  );
+  const prevYt = CONFIG.YTDLP_BIN;
+  CONFIG.YTDLP_BIN = spyBin;
+
+  const jobId = insertJob("https://example.com/cancel-during-reconcile", DownloadEngine.YTDLP);
+
+  t.mock.method(downloadQueue, "getJob", async () => undefined);
+  t.mock.method(downloadQueue, "getJobs", async () => [] as never);
+  t.mock.method(DownloadArchiveService, "reconcileWithDiskAsync", async () => {
+    // Simulate user cancelling the job while disk reconciliation is awaiting I/O
+    await DownloadService.cancel(testUserId, jobId);
+    return { prunedYtDlp: 0, prunedGalleryDl: 0, clearedAll: false };
+  });
+
+  try {
+    await processDownloadJob({
+      data: {
+        jobId,
+        userId: testUserId,
+        url: "https://example.com/cancel-during-reconcile",
+        engine: DownloadEngine.YTDLP,
+        targetSubPath: "",
+      },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    });
+
+    const row = db
+      .select()
+      .from(downloadJobs)
+      .where(eq(downloadJobs.id, jobId))
+      .get()!;
+    assert.equal(row.status, DownloadStatus.CANCELLED);
+    assert.equal(fs.existsSync(spawnMarker), false);
+  } finally {
+    CONFIG.YTDLP_BIN = prevYt;
+    clearCancelledDownloadFlag(jobId);
+  }
+});
+
+test("reconcileDownloadJobsOnStartup and removeBullMqJobsForDownload recognize paused BullMQ queue jobs", async (t) => {
+  const pausedJobId = insertJob("https://example.com/paused-job", DownloadEngine.YTDLP);
+  let removedFromPaused = false;
+  const requeuedJobIds: string[] = [];
+
+  t.mock.method(downloadQueue, "waitUntilReady", async () => ({}) as never);
+  t.mock.method(downloadQueue, "getJob", async () => undefined);
+  t.mock.method(
+    downloadQueue,
+    "add",
+    async (_name: string, data: { jobId?: string }) => {
+      if (data?.jobId) requeuedJobIds.push(data.jobId);
+      return { id: "dup" } as never;
+    },
+  );
+  t.mock.method(downloadQueue, "getJobs", async (types: string[]) => {
+    if (types[0] === "paused") {
+      return [
+        {
+          id: pausedJobId,
+          data: { jobId: pausedJobId },
+          remove: async () => {
+            removedFromPaused = true;
+          },
+        },
+      ] as never;
+    }
+    return [] as never;
+  });
+
+  try {
+    await reconcileDownloadJobsOnStartup();
+    assert.equal(
+      requeuedJobIds.includes(pausedJobId),
+      false,
+      "paused BullMQ job must not be re-enqueued as a duplicate",
+    );
+
+    const removed = await removeBullMqJobsForDownload(pausedJobId);
+    assert.equal(removed, 1);
+    assert.equal(removedFromPaused, true);
+  } finally {
+    db.delete(downloadJobs).where(eq(downloadJobs.id, pausedJobId)).run();
+  }
+});
+
+test("transient retry flushes throttled downloadedItems and outputPath before moving back to QUEUED", async () => {
+  const userRoot = FilesService.ensureUserRootDir(testUserId);
+  const albumDir = path.join(userRoot, "TransientRetryAlbum");
+  fs.mkdirSync(albumDir, { recursive: true });
+  const f1 = path.join(albumDir, "01.jpg");
+  const f2 = path.join(albumDir, "02.jpg");
+  fs.writeFileSync(f1, "a");
+  fs.writeFileSync(f2, "b");
+
+  const flakyGdl = createMockBinary(
+    "gallery-dl-transient-flush",
+    `
+      process.stdout.write(${JSON.stringify(f1)} + "\\n");
+      process.stdout.write(${JSON.stringify(f2)} + "\\n");
+      process.stderr.write("[pixiv][error] Connection reset by peer\\n");
+      process.exit(1);
+    `,
+  );
+  const prevGdl = CONFIG.GALLERYDL_BIN;
+  CONFIG.GALLERYDL_BIN = flakyGdl;
+
+  const jobId = insertJob("https://pixiv.net/artworks/444555", DownloadEngine.GALLERYDL);
+
+  try {
+    await assert.rejects(() =>
+      processDownloadJob({
+        data: {
+          jobId,
+          userId: testUserId,
+          url: "https://pixiv.net/artworks/444555",
+          engine: DownloadEngine.GALLERYDL,
+          targetSubPath: "",
+        },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }),
+    );
+
+    const row = db
+      .select()
+      .from(downloadJobs)
+      .where(eq(downloadJobs.id, jobId))
+      .get()!;
+    assert.equal(row.status, DownloadStatus.QUEUED);
+    assert.equal(row.downloadedItems, 2);
+    assert.equal(row.outputPath, "TransientRetryAlbum/02.jpg");
+  } finally {
+    CONFIG.GALLERYDL_BIN = prevGdl;
+  }
+});
+
+test("downloadLogStore.markCompleted notifies completion listeners for SSE stream termination", () => {
+  const logJobId = `log-complete-${crypto.randomUUID()}`;
+  const receivedLines: string[] = [];
+  let completedStatus: string | null = null;
+
+  const unsubscribe = downloadLogStore.subscribe(
+    logJobId,
+    (entry) => receivedLines.push(entry.text),
+    (status) => {
+      completedStatus = status;
+    },
+  );
+
+  downloadLogStore.append(logJobId, "system", "Running download");
+  downloadLogStore.markCompleted(logJobId, DownloadStatus.COMPLETED);
+
+  assert.deepEqual(receivedLines, ["Running download"]);
+  assert.equal(completedStatus, DownloadStatus.COMPLETED);
+
+  unsubscribe();
+  downloadLogStore.clear(logJobId);
+});
+
+test("cancelling a download terminates spawned grandchild processes (process-group kill)", async () => {
+  if (process.platform === "win32") return;
+
+  const pidFile = path.join(tempRoot, `grandchild-${crypto.randomUUID()}.pid`);
+  const parentBin = createMockBinary(
+    "yt-dlp-spawns-grandchild",
+    `
+      const { spawn } = require("child_process");
+      const fs = require("fs");
+      const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid));
+      setInterval(() => {}, 1000);
+    `,
+  );
+
+  const prevYt = CONFIG.YTDLP_BIN;
+  CONFIG.YTDLP_BIN = parentBin;
+  const jobId = insertJob("https://example.com/grandchild-kill", DownloadEngine.YTDLP);
+
+  try {
+    const runPromise = processDownloadJob({
+      data: {
+        jobId,
+        userId: testUserId,
+        url: "https://example.com/grandchild-kill",
+        engine: DownloadEngine.YTDLP,
+        targetSubPath: "",
+      },
+      attemptsMade: 0,
+      opts: { attempts: 1 },
+    });
+
+    // Wait until grandchild PID file is written
+    for (let i = 0; i < 40 && !fs.existsSync(pidFile); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(pidFile), true, "grandchild pid file should exist");
+    const grandPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isFinite(grandPid) && grandPid > 0);
+
+    cancelActiveDownload(jobId);
+    await runPromise;
+
+    // Give kernel a brief moment to reap the process group
+    await new Promise((r) => setTimeout(r, 80));
+    let stillAlive = true;
+    try {
+      process.kill(grandPid, 0);
+    } catch {
+      stillAlive = false;
+    }
+    assert.equal(stillAlive, false, "grandchild process should be terminated with parent group");
+  } finally {
+    CONFIG.YTDLP_BIN = prevYt;
+    clearCancelledDownloadFlag(jobId);
+  }
 });

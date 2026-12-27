@@ -344,7 +344,7 @@ export function buildCliArgs(options: {
     "-O",
     'ffmpeg-args=["-c:v","libx264","-crf","18","-pix_fmt","yuv420p","-movflags","+faststart","-an"]',
     "--Print",
-    `after:${ARCHIVE_MARKER_PREFIX}{_archive_key}`,
+    `after:${ARCHIVE_MARKER_PREFIX}{_archive_key}\t{_path}`,
   ];
 
   if (ffmpegBin && ffmpegBin !== "ffmpeg") {
@@ -553,6 +553,29 @@ function appendBounded(buffer: string[], line: string, maxLines: number): void {
   }
 }
 
+export function killChildProcessTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+): void {
+  if (
+    process.platform !== "win32" &&
+    typeof child.pid === "number" &&
+    child.pid > 0
+  ) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Process group may have already exited or child is not a group leader; fall back to direct kill
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process may have already exited
+  }
+}
+
 export function runNativeDownloaderCli(options: CliRunOptions): Promise<CliRunResult> {
   const {
     engine,
@@ -630,6 +653,7 @@ export function runNativeDownloaderCli(options: CliRunOptions): Promise<CliRunRe
       child = spawn(bin, args, {
         cwd: outputDirAbs,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
         windowsHide: true,
         env: {
           ...process.env,
@@ -663,18 +687,10 @@ export function runNativeDownloaderCli(options: CliRunOptions): Promise<CliRunRe
       if (inactivityTimer) clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        killChildProcessTree(child, "SIGTERM");
         forceKillTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
+            killChildProcessTree(child, "SIGKILL");
           }
         }, 5000);
         forceKillTimer.unref();
@@ -690,7 +706,8 @@ export function runNativeDownloaderCli(options: CliRunOptions): Promise<CliRunRe
       if (cleanLine.startsWith(ARCHIVE_MARKER_PREFIX)) {
         const payload = cleanLine.slice(ARCHIVE_MARKER_PREFIX.length);
         if (engine === DownloadEngine.YTDLP) {
-          const [extractorKey, itemId, rawFilepath] = payload.split("\t");
+          const [extractorKey, itemId, ...restFilepath] = payload.split("\t");
+          const rawFilepath = restFilepath.join("\t");
           if (
             extractorKey &&
             itemId &&
@@ -711,9 +728,19 @@ export function runNativeDownloaderCli(options: CliRunOptions): Promise<CliRunRe
             }
           }
         } else {
-          const archiveKey = payload.trim();
-          const relPath = state.lastDownloadedRelPath;
+          const tabIdx = payload.indexOf("\t");
+          const rawArchiveKey = tabIdx >= 0 ? payload.slice(0, tabIdx) : payload;
+          const rawPostPath = tabIdx >= 0 ? payload.slice(tabIdx + 1) : undefined;
+          const archiveKey = rawArchiveKey.trim();
+          const postRelPath =
+            rawPostPath && rawPostPath.trim() && rawPostPath.trim() !== "None"
+              ? toUserRelativePosix(userRootAbs, rawPostPath.trim())
+              : null;
+          const relPath = postRelPath ?? state.lastDownloadedRelPath;
           state.lastDownloadedRelPath = null;
+          if (postRelPath) {
+            state.outputPath = postRelPath;
+          }
           if (archiveKey && archiveKey !== "None" && relPath) {
             onArchiveEntry?.({
               engine: DownloadEngine.GALLERYDL,
